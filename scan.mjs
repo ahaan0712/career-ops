@@ -39,6 +39,7 @@ import yaml from 'js-yaml';
 import { makeHttpCtx } from './providers/_http.mjs';
 import { buildTrustValidator } from './providers/_trust-validator.mjs';
 import { loadProviders, resolveProvider } from './providers/_registry.mjs';
+import { classifyCpt } from './providers/_cpt-gate.mjs';
 import { mergeProviderPlugins } from './plugins/_engine.mjs';
 import { classifyFetchError } from './verify-portals.mjs';
 import { fingerprintText, findCrossListings } from './fingerprint-core.mjs';
@@ -1342,6 +1343,16 @@ async function main() {
   }
 
   const locationFilter = buildLocationFilter(config.location_filter);
+  // CPT work-authorization gate (opt-in via portals.yml `cpt_gate:`). When the
+  // block is absent the gate is disabled and the scan stays byte-identical.
+  //   cpt_gate:
+  //     enabled: true        # run classifyCpt() over every posting
+  //     drop_fail: true      # drop 'fail' verdicts (default true when enabled)
+  //     flag_unknown: true   # keep 'unknown' but annotate note (default true)
+  const cptCfg = config.cpt_gate && typeof config.cpt_gate === 'object' ? config.cpt_gate : null;
+  const cptEnabled = Boolean(cptCfg && cptCfg.enabled);
+  const cptDropFail = cptEnabled && cptCfg.drop_fail !== false;
+  const cptFlagUnknown = cptEnabled && cptCfg.flag_unknown !== false;
   const postingAgeFilter = buildPostingAgeFilter(config.max_posting_age_days);
   const salaryFilter = buildSalaryFilter(config.salary_filter);
   const trustValidator = buildTrustValidator(config.trust_filter);
@@ -1423,6 +1434,10 @@ async function main() {
   let totalFilteredCooldown = 0;
   const cooldownOffers = [];
   let totalFound = 0;
+  let totalFilteredCpt = 0;
+  // Source-diversity accounting (Layer 1): raw row count per feed marked
+  // `layer1: true` in portals.yml, so a feed that dies quietly is caught.
+  const layer1RawCounts = [];
   let totalFilteredTitle = 0;
   let totalFilteredTier = 0;
   let totalFilteredLocation = 0;
@@ -1463,6 +1478,11 @@ async function main() {
       if (!company._isBoard && jobs.length === 0) {
         emptyTargets.push(company.name);
       }
+      // Layer 1 broad-sweep feeds: record raw ingest count for the
+      // source-diversity check (a broken feed returns near-zero rows).
+      if (company.layer1 === true) {
+        layer1RawCounts.push({ name: company.name, count: jobs.length });
+      }
 
       for (const job of jobs) {
         // Trust enrichment — runs before filters, never drops
@@ -1487,6 +1507,26 @@ async function main() {
             const label = `blacklisted${blEntry.reason ? `: ${blEntry.reason}` : ''}`;
             job.note = typeof job.note === 'string' && job.note.trim()
               ? `${label} — ${job.note}`
+              : label;
+          }
+        }
+
+        // CPT work-authorization gate (#Layer-1). Runs FIRST — before the title
+        // filter — so a work-auth blocker is dropped no matter how well the
+        // title matches. 'fail' → drop; 'unknown' → keep, flagged for a manual
+        // check at evaluation time; 'pass' → keep. Applied to every posting
+        // (Layer 1 feeds and Layer 2 watchlist companies alike).
+        if (cptEnabled) {
+          const cpt = classifyCpt(job);
+          if (cpt.verdict === 'fail' && cptDropFail) {
+            totalFilteredCpt++;
+            continue;
+          }
+          job.cptVerdict = cpt.verdict;
+          if (cpt.verdict === 'unknown' && cptFlagUnknown) {
+            const label = 'CPT: verify';
+            job.note = typeof job.note === 'string' && job.note.trim()
+              ? `${job.note} — ${label}`
               : label;
           }
         }
@@ -1540,6 +1580,16 @@ async function main() {
         // rediscovery fallback. A null domain (no careers_url) marks the offer
         // as broad-discovery — ineligible for the fallback, per the issue scope.
         const careersUrlDomain = extractCareersUrlDomain(company.careers_url);
+        // Layer 2 priority watchlist: tag dream-firm postings so the pipeline
+        // and the evaluation step can boost their ranking. Additive only — this
+        // never narrows Layer 1; it just annotates.
+        if (company.watchlist === true) {
+          job.watchlist = true;
+          const label = '[watchlist]';
+          job.note = typeof job.note === 'string' && job.note.trim()
+            ? `${label} ${job.note}`
+            : label;
+        }
         newOffers.push({
           ...job,
           source: sourceName,
@@ -1557,6 +1607,44 @@ async function main() {
   });
 
   await parallelFetch(tasks, CONCURRENCY);
+
+  // 5.1. Source-diversity check (Layer 1). A daily-updated aggregator feed that
+  // dies quietly (repo renamed, branch deleted, format changed) returns near-zero
+  // rows — and the scan would silently show a short list. Warn LOUDLY instead of
+  // letting a broken source masquerade as "not much posted today".
+  //   source_diversity:
+  //     min_layer1_postings: 50   # total raw Layer-1 rows below this → warn
+  const sdCfg = config.source_diversity && typeof config.source_diversity === 'object'
+    ? config.source_diversity : {};
+  const minLayer1 = Number.isFinite(sdCfg.min_layer1_postings) ? sdCfg.min_layer1_postings : 50;
+  // Every enabled Layer-1 target we EXPECTED to hear from. A feed that threw
+  // (404, DNS, format change) never lands in layer1RawCounts, so we reconcile
+  // against the expected set — otherwise a hard-erroring feed dies silently
+  // whenever the surviving feed alone clears the threshold.
+  const expectedLayer1 = targets.filter(t => t.layer1 === true).map(t => t.name);
+  if (expectedLayer1.length > 0) {
+    const reported = new Map(layer1RawCounts.map(f => [f.name, f.count]));
+    const layer1Total = layer1RawCounts.reduce((s, f) => s + f.count, 0);
+    const perFeed = expectedLayer1.map(name => ({
+      name,
+      count: reported.has(name) ? reported.get(name) : null, // null = errored / no response
+    }));
+    const brokenFeeds = perFeed.filter(f => f.count === null || f.count === 0);
+    if (brokenFeeds.length > 0 || layer1Total < minLayer1) {
+      console.log(`\n${'⚠️ '.repeat(15)}`);
+      console.log(`SOURCE-DIVERSITY WARNING — a Layer 1 feed may be broken.`);
+      console.log(`  Layer 1 ingested ${layer1Total} raw posting(s) across ${expectedLayer1.length} expected feed(s); threshold ≥ ${minLayer1}.`);
+      for (const f of perFeed) {
+        let mark;
+        if (f.count === null) mark = '❌ no response — feed ERRORED (see errors below)';
+        else if (f.count === 0) mark = '❌ 0 rows — likely DOWN or format changed';
+        else mark = `• ${f.count} rows`;
+        console.log(`  ${f.name}: ${mark}`);
+      }
+      console.log(`  Do NOT treat this run's short list as the real market. Check the feed URLs before trusting the results.`);
+      console.log(`${'⚠️ '.repeat(15)}`);
+    }
+  }
 
   // 5.5. Optional liveness verification — drop expired and guard-rejected postings
   let verifiedOffers = newOffers;
@@ -1644,6 +1732,9 @@ async function main() {
   console.log(`Companies scanned:     ${summaryCompanies}`);
   if (summaryBoards > 0) console.log(`Job boards scanned:    ${summaryBoards}`);
   console.log(`Total jobs found:      ${totalFound}`);
+  if (cptEnabled) {
+    console.log(`Filtered by CPT gate:  ${totalFilteredCpt} removed (work-auth blockers)`);
+  }
   console.log(`Filtered by title:     ${totalFilteredTitle} removed`);
   if (skipTiers.length > 0) {
     console.log(`Filtered by tier:      ${totalFilteredTier} removed`);
